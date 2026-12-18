@@ -1,0 +1,992 @@
+diff --git a/hyworld2/worldgen/gen_gs_data.py b/hyworld2/worldgen/gen_gs_data.py
+index 4ec3dea..a7bf575 100755
+--- a/hyworld2/worldgen/gen_gs_data.py
++++ b/hyworld2/worldgen/gen_gs_data.py
+@@ -29,7 +29,16 @@ def save_io(fname, frame_img, depth_path, normal_map, w2c, K, output_path):
+     # Save the RGB frame.
+     frame_img.save(img_path)
+     if depth_path is not None:
+-        shutil.copy(depth_path, depth_target_path)
++        depth = cv2.imread(depth_path, cv2.IMREAD_UNCHANGED)
++        if depth is None:
++            raise ValueError(f"Failed to read depth image: {depth_path}")
++        target_size = frame_img.size
++        if (depth.shape[1], depth.shape[0]) != target_size:
++            depth = cv2.resize(depth, target_size, interpolation=cv2.INTER_NEAREST)
++            if not cv2.imwrite(depth_target_path, depth):
++                raise ValueError(f"Failed to save resized depth image: {depth_target_path}")
++        else:
++            shutil.copy(depth_path, depth_target_path)
+
+     if normal_map is not None:
+         Image.fromarray(((normal_map + 1.0) / 2.0 * 255.0).astype(np.uint8)).save(normal_path)
+@@ -95,7 +104,8 @@ if __name__ == '__main__':
+
+     fov_x, fov_y = 120, 90
+
+-    moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to(device)
++    moge_model_id = os.environ.get("MOGE_MODEL_ID", "Ruicheng/moge-2-vitl-normal")
++    moge_model = MoGeModel.from_pretrained(moge_model_id).to(device)
+     moge_model.eval()
+
+     if args.scene_name:
+@@ -260,6 +270,23 @@ if __name__ == '__main__':
+                 w2cs = np.array(render_camera["extrinsic"])
+                 Ks = np.array(render_camera["intrinsic"])
+
++                # WorldStereo outputs 832x480 videos while trajectory cameras
++                # may have been rendered at a larger resolution (for example
++                # 1280x720).  Scale pixel-space intrinsics to the actual GS RGB
++                # frame size so RGB, aligned depth and cameras stay consistent.
++                with Image.open(os.path.join(view_dir, "start_frame.png")) as camera_reference:
++                    camera_width, camera_height = camera_reference.size
++                if (camera_width, camera_height) != (img_width, img_height):
++                    scale_x = img_width / camera_width
++                    scale_y = img_height / camera_height
++                    Ks = Ks.copy()
++                    Ks[:, 0, :] *= scale_x
++                    Ks[:, 1, :] *= scale_y
++                    rank0_log(
++                        f"Scaled camera intrinsics for {view_id}/{traj_id}: "
++                        f"{camera_width}x{camera_height} -> {img_width}x{img_height}"
++                    )
++
+                 if w2cs.shape[0] != len(frames):
+                     if w2cs.shape[0] == 81 and len(frames) == 21:
+                         rank0_log(f"Downsampling cameras from {w2cs.shape[0]} to {len(frames)}")
+diff --git a/hyworld2/worldgen/models/pipelines/_pipeline_common.py b/hyworld2/worldgen/models/pipelines/_pipeline_common.py
+index f3dce11..96d50c4 100644
+--- a/hyworld2/worldgen/models/pipelines/_pipeline_common.py
++++ b/hyworld2/worldgen/models/pipelines/_pipeline_common.py
+@@ -84,6 +84,22 @@ class KeyframePipelineMixin:
+         self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
+         self.image_processor = image_processor
+
++    def _vae_on(self, device):
++        """v9.19.19：VAE 平时在 CPU，用到时搬上卡并统一精度（diffusers 会留下零散 fp32 参数）。"""
++        vae = getattr(self, "vae", None)
++        if vae is None:
++            return None
++        inner = getattr(vae, "_inner", vae)
++        try:
++            p0 = next(inner.parameters())
++        except (StopIteration, AttributeError):
++            return None
++        if p0.device != torch.device(device):
++            inner.to(device=device, dtype=torch.bfloat16)
++        elif p0.dtype != torch.bfloat16:
++            inner.to(dtype=torch.bfloat16)
++        return None
++
+     def _pipeline_execution_device(self):
+         execution_device = self._execution_device
+         return execution_device() if callable(execution_device) else execution_device
+@@ -115,7 +131,10 @@ class KeyframePipelineMixin:
+         text_input_ids, mask = text_inputs.input_ids, text_inputs.attention_mask
+         seq_lens = mask.gt(0).sum(dim=1).long()
+
+-        prompt_embeds = self.text_encoder(text_input_ids.to(device), mask.to(device)).last_hidden_state
++        # v9.19.19: text_encoder 可能是"CPU 上执行"的惰性包装（见 worldstereo_wrapper），
++        # 那时输入要留在 CPU；编码结果由包装器搬到 device。
++        _te_device = getattr(self.text_encoder, "_exec_device", device)
++        prompt_embeds = self.text_encoder(text_input_ids.to(_te_device), mask.to(_te_device)).last_hidden_state
+         prompt_embeds = prompt_embeds.to(dtype=dtype, device=device)
+         prompt_embeds = [u[:v] for u, v in zip(prompt_embeds, seq_lens)]
+         prompt_embeds = torch.stack(
+@@ -298,12 +317,14 @@ class KeyframePipelineMixin:
+                 ]
+                 latent_condition = torch.cat(latent_condition)
+             else:
++                self._vae_on(video_condition.device)
+                 latent_condition = retrieve_latents(self.vae.encode(video_condition), sample_mode="argmax")
+                 latent_condition = latent_condition.repeat(batch_size, 1, 1, 1, 1)
+
+             latent_condition = (latent_condition - latents_mean) * latents_std
+         elif latent_cond_mode == "first_frame_only":
+             first_frame = image.to(device=device, dtype=self.vae.dtype)
++            self._vae_on(first_frame.device)
+             first_frame_latent = retrieve_latents(self.vae.encode(first_frame), sample_mode="argmax")
+             first_frame_latent = first_frame_latent.repeat(batch_size, 1, 1, 1, 1)
+             first_frame_latent = (first_frame_latent - latents_mean) * latents_std
+@@ -311,6 +332,7 @@ class KeyframePipelineMixin:
+             zero_image = image.new_zeros(image.shape[0], image.shape[1], 1, height, width).to(
+                 device=device, dtype=self.vae.dtype
+             )
++            self._vae_on(zero_image.device)
+             zero_latents = retrieve_latents(self.vae.encode(zero_image), sample_mode="argmax")
+             zero_latents = zero_latents.repeat(batch_size, 1, num_latent_frames - 1, 1, 1)
+             zero_latents = (zero_latents - latents_mean) * latents_std
+diff --git a/hyworld2/worldgen/models/worldstereo_wrapper.py b/hyworld2/worldgen/models/worldstereo_wrapper.py
+index 4789e88..f68ad35 100644
+--- a/hyworld2/worldgen/models/worldstereo_wrapper.py
++++ b/hyworld2/worldgen/models/worldstereo_wrapper.py
+@@ -105,6 +105,109 @@ def _get_half_dtype() -> torch.dtype:
+         return torch.float32
+
+
++def _move_tensors(obj, device):
++    """递归把张量搬到 device，并保持容器原类型（transformers 的 ModelOutput 是 dict 子类）。"""
++    if torch.is_tensor(obj):
++        return obj.to(device)
++    if isinstance(obj, tuple) and hasattr(obj, "_fields"):        # namedtuple
++        return type(obj)(*[_move_tensors(v, device) for v in obj])
++    if isinstance(obj, (list, tuple)):
++        moved = [_move_tensors(v, device) for v in obj]
++        return type(obj)(moved) if isinstance(obj, list) else tuple(moved)
++    if hasattr(obj, "keys") and hasattr(obj, "__setitem__"):
++        # ModelOutput / OrderedDict / dict：原地替换并保留类型
++        try:
++            for k in list(obj.keys()):
++                obj[k] = _move_tensors(obj[k], device)
++            return obj
++        except Exception:
++            return obj
++    return obj
++
++
++class _LazyDeviceModule(torch.nn.Module):
++    """v9.19.19：把模块放在指定设备上算，返回结果搬到目标设备。
++    UMT5 用 CPU（32 GB 卡被 14B 占满），VAE 用显卡（CPU 编解码太慢）。
++    属性访问（如 vae.encode / vae.config）也代理，且先保证模块在位的设备正确。"""
++
++    def __init__(self, inner: torch.nn.Module, device, exec_device=None):
++        super().__init__()
++        object.__setattr__(self, "_inner", inner)
++        object.__setattr__(self, "_target", device)
++        object.__setattr__(self, "_exec_device", torch.device(exec_device or os.environ.get("HY2_LAZY_EXEC_DEVICE", "cpu")))
++
++    def __getattr__(self, name):
++        if name in ("_inner", "_target", "_exec_device"):
++            raise AttributeError(name)
++        return getattr(self._inner, name)
++
++    def _activate(self):
++        if next(self._inner.parameters(), None) is not None:
++            cur = next(self._inner.parameters()).device
++            if cur != self._exec_device:
++                self._inner.to(self._exec_device)
++
++    def __call__(self, *args, **kwargs):
++        self._activate()
++        args = tuple(a.to(self._exec_device) if torch.is_tensor(a) else a for a in args)
++        kwargs = {k: (v.to(self._exec_device) if torch.is_tensor(v) else v) for k, v in kwargs.items()}
++        # VAE 里个别层参数仍是 fp32（diffusers 不强制转换），用 autocast 统一混合精度
++        if self._exec_device.type == "cuda":
++            with torch.autocast("cuda", dtype=torch.bfloat16):
++                out = self._inner(*args, **kwargs)
++        else:
++            out = self._inner(*args, **kwargs)
++        return _move_tensors(out, self._target)
++
++    def forward(self, *args, **kwargs):
++        return self._inner(*args, **kwargs)
++
++
++def _enable_block_streaming(transformer, device, half_dtype, reserved_gb):
++    """v9.19.19：32 GB 单卡装不下 14B 主干。块级流式——blocks 之外的模块常驻显卡，
++    blocks 留在 CPU，前向时整块换入、用完换回。
++    本机 GPU 间 NCCL 传输 ≥1 MB 不可用（FSDP/SP 都跑不了），这是唯一的单卡方案。"""
++    import gc
++    blocks = list(getattr(transformer, "blocks", []) or [])
++
++    transformer.to("cpu")
++
++    # 非块部分：模块级搬到显卡（模块里全部参数一起搬，包括 scale_shift_table 这类 buffer）
++    with torch.no_grad():
++        for name, mod in transformer.named_children():
++            if name == "blocks":
++                continue
++            mod.to(device=device, dtype=half_dtype)
++        # 根模块直接挂着的参数/buffer
++        for prm in transformer.parameters(recurse=False):
++            prm.data = prm.data.to(device=device, dtype=half_dtype)
++        for buf in transformer.buffers(recurse=False):
++            buf.data = buf.data.to(device=device,
++                                   dtype=half_dtype if buf.is_floating_point() else buf.dtype)
++        for k, v in list(transformer._buffers.items()):
++            if v is not None and v.device.type != "cuda":
++                transformer._buffers[k] = v.to(device=device, dtype=half_dtype if v.is_floating_point() else v.dtype)
++
++    for blk in blocks:
++        blk.to(device="cpu", dtype=half_dtype)
++
++        def _pre(mod, args, **_):
++            mod.to(device)
++            return None
++
++        def _post(mod, args, out, **_):
++            mod.to("cpu")
++            return None
++
++        blk.register_forward_pre_hook(_pre)
++        blk.register_forward_hook(_post)
++
++    gc.collect()
++    torch.cuda.empty_cache()
++    rank0_log(f"block streaming: {len(blocks)} blocks streamed, other modules resident on GPU")
++    return transformer
++
++
+ class WorldStereo:
+     """Diffusers-style wrapper that owns every sub-model and its pipeline."""
+
+@@ -165,6 +268,9 @@ class WorldStereo:
+             )
+
+         cfg = OmegaConf.create(cls._load_hf_config(json_cfg_path))
++        local_base_model = os.environ.get("WORLDSTEREO_BASE_MODEL_PATH")
++        if local_base_model:
++            cfg.base_model = local_base_model
+         model_weights_path = safetensors_path
+
+         model_type = subfolder
+@@ -262,26 +368,27 @@ class WorldStereo:
+                 torch_dtype=half_dtype,
+             )
+         else:
++            # v9.19.19: 先建在 CPU 上，再交给 FSDP 分片。默认 device_map 会先把整个 14B 放进显存，
++            # 32 GB 卡上从第一层就 OOM，后续的 fully_shard 根本没机会执行。
++            # v9.19.19: 单卡 32 GB 装不下 14B 主干，而本机 GPU 间 NCCL 传输不可用（1 MB 以上
++            # 必非法访存），无法用 FSDP 双卡分片。改为 accelerate 的 CPU offload：只把当前用到的
++            # 块留在显存，其余驻留主机内存（251 GB 完全够）。
++            _offload = os.environ.get("HY2_TRANSFORMER_CPU_OFFLOAD") == "1" and not fsdp
+             transformer = WorldStereoRefSModel.from_pretrained(
+                 cfg.base_model,
+                 subfolder="transformer",
+                 controlnet_cfg=cfg.controlnet_cfg,
+                 torch_dtype=half_dtype,
++                device_map="cpu" if (fsdp or _offload) else None,
++                low_cpu_mem_usage=bool(fsdp or _offload),
+             )
+
+         rank0_log("Building ControlNet…")
+         transformer.build_controlnet(load_uni3c=False, freeze_backbone=cfg.freeze_backbone)
+-
+-        if sp_world_size > 1:
+-            transformer.sp_size = sp_world_size
+-            for layer in transformer.controlnet.controlnet_blocks:
+-                layer.self_attn.processor.sp_size = sp_world_size
+-            for block in transformer.blocks:
+-                if model_type == "worldstereo-camera":
+-                    block.attn1.set_processor(WanAttnProcessorSP(sp_size=sp_world_size))
+-                else:
+-                    block.attn1.processor.sp_size = sp_world_size
+-
++        if not fsdp and not _offload:
++            # v9.19.19: 非 FSDP 路径原本不统一精度，ControlNet 会留在 fp32 与 bf16 输入冲突。
++            # offload 模式下由 accelerate hook 管理，不能整体 .to()，改用逐参数原地转换。
++            transformer = transformer.to(half_dtype)
+         rank0_log(f"Loading HF safetensors weights from {weights_path}…")
+         weights = load_safetensors(weights_path, device="cpu")
+
+@@ -336,6 +443,8 @@ class WorldStereo:
+                 fully_shard(layer, **fsdp_kwargs)
+             fully_shard(transformer, **fsdp_kwargs)
+             rank0_log("FSDP wrapping done for transformer.")
++        elif _offload:
++            _enable_block_streaming(transformer, device, half_dtype, os.environ.get("HY2_TRANSFORMER_MAX_GPU", "18GiB"))
+         else:
+             transformer = transformer.to(device=device)
+
+@@ -350,18 +459,23 @@ class WorldStereo:
+
+         # ---- text encoder ----
+         rank0_log("Loading TextEncoder (UMT5)…")
++        # v9.19.19: 32 GB 卡上 fp32 的 UMT5(约 19 GB) 即便 FSDP 分片也会在铺本地分片时 OOM，
++        # 因此 FSDP 路径改用 bf16 装载；只影响提示词编码精度（官方推理本来就是 bf16 主干）。
++        _aux_dtype = torch.bfloat16 if fsdp else torch.float32
+         text_encoder = UMT5EncoderModel.from_pretrained(
+-            cfg.base_model, subfolder="text_encoder", torch_dtype=torch.float32, local_files_only=local_files_only
++            cfg.base_model, subfolder="text_encoder", torch_dtype=_aux_dtype, local_files_only=local_files_only
+         ).eval()
+         if _tr.__version__ >= "5.0.0":
+             rank0_log("Patching text_encoder.encoder.embed_tokens for transformers>=5.0.0", "WARNING")
+             text_encoder.encoder.embed_tokens = text_encoder.shared
+-        text_encoder = torch.compile(text_encoder)
++        # v9.19.19: FSDP 分片后的模块再走 torch.compile 会触发 shard 进程组的 CUDA 非法访存，FSDP 路径直接跳过编译。
++        if not fsdp:
++            text_encoder = torch.compile(text_encoder)
+
+         # ---- image encoder ----
+         rank0_log("Loading ImageEncoder (CLIP)…")
+         image_clip = CLIPVisionModel.from_pretrained(
+-            cfg.base_model, subfolder="image_encoder", torch_dtype=torch.float32, local_files_only=local_files_only
++            cfg.base_model, subfolder="image_encoder", torch_dtype=_aux_dtype, local_files_only=local_files_only
+         ).eval()
+         if _tr.__version__ >= "5.0.0":
+             rank0_log("Patching CLIP vision forward for transformers>=5.0.0", "WARNING")
+@@ -397,33 +511,23 @@ class WorldStereo:
+         vae = AutoencoderKLWan.from_pretrained(
+             cfg.base_model, subfolder="vae", torch_dtype=vae_dtype, local_files_only=local_files_only
+         ).eval()
+-        vae = torch.compile(vae)
++        if not fsdp:
++            vae = torch.compile(vae)
+
+-        if fsdp:
+-            fsdp_kwargs = dict(
+-                mp_policy=MixedPrecisionPolicy(
+-                    param_dtype=torch.float32, reduce_dtype=torch.float32,
+-                ),
+-                mesh=device_mesh["rep", "shard"],
+-                reshard_after_forward=True,
+-            )
+-            for layer in text_encoder.encoder.block:
+-                fully_shard(layer, **fsdp_kwargs)
+-            fully_shard(text_encoder, **fsdp_kwargs)
+-            rank0_log("FSDP wrapping done for T5.")
++        # v9.19.19: 文本编码器/CLIP 不进 FSDP。两者只在提示编码时用一次；分片后的 T5 在
++        # unshard 的 all-gather 上失败（CUDA_LAUNCH_BLOCKING=1 定位到 _get_t5_prompt_embeds）。
++        # 改为留 CPU、用时临时上卡，避免与 14B 主干抢 32 GB 显存。
++        text_encoder = _LazyDeviceModule(text_encoder.cpu(), device)
++        image_clip = _LazyDeviceModule(image_clip.cpu(), device)
++        # 装置包装后用不到 .dtype 之外的属性，保持与原来一致
+
+-            for layer in image_clip.vision_model.encoder.layers:
+-                fully_shard(layer, **fsdp_kwargs)
+-            fully_shard(image_clip, **fsdp_kwargs)
+-            rank0_log("FSDP wrapping done for CLIP.")
++        gc.collect()
++        torch.cuda.empty_cache()
+
+-            gc.collect()
+-            torch.cuda.empty_cache()
++        if fsdp or os.environ.get("HY2_TRANSFORMER_CPU_OFFLOAD") == "1":
++            vae = _LazyDeviceModule(vae.cpu(), device, exec_device=device)
+         else:
+-            text_encoder = text_encoder.to(device=device)
+-            image_clip = image_clip.to(device=device)
+-
+-        vae = vae.to(device=device)
++            vae = vae.to(device=device)
+         return text_encoder, image_clip, vae
+
+     @staticmethod
+@@ -477,4 +581,4 @@ class WorldStereo:
+                 vae_compile_mode="max-autotune",
+             )
+
+-        raise ValueError(f"Unknown model_type: {model_type!r}")
+\ No newline at end of file
++        raise ValueError(f"Unknown model_type: {model_type!r}")
+diff --git a/hyworld2/worldgen/src/retrieval_wm.py b/hyworld2/worldgen/src/retrieval_wm.py
+index 401a039..7fe3e8c 100755
+--- a/hyworld2/worldgen/src/retrieval_wm.py
++++ b/hyworld2/worldgen/src/retrieval_wm.py
+@@ -421,9 +421,9 @@ class CameraSelector:
+         """Load the pretrained model."""
+         if extractor == 'dinov2':
+             from transformers import AutoImageProcessor, AutoModel
+-            model_path = 'facebook/dinov2-base'
+-            self.processor = AutoImageProcessor.from_pretrained(model_path, use_fast=True)
+-            self.model = AutoModel.from_pretrained(model_path).to(self.device)
++            model_path = os.environ.get('DINOV2_MODEL_PATH', 'facebook/dinov2-base')
++            self.processor = AutoImageProcessor.from_pretrained(model_path, use_fast=True, local_files_only=os.path.isdir(model_path))
++            self.model = AutoModel.from_pretrained(model_path, local_files_only=os.path.isdir(model_path)).to(self.device)
+         else:
+             raise ValueError(f"Unknown feature extractor: {extractor}")
+
+@@ -814,7 +814,7 @@ class PanoramaMemoryBank:
+
+         rank0_log(f"Initializing Moge Model...")
+         if moge_model is None:
+-            self.moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to(device)
++            self.moge_model = MoGeModel.from_pretrained(os.environ.get("MOGE_MODEL_ID", "Ruicheng/moge-2-vitl-normal")).to(device)
+         else:
+             self.moge_model = moge_model
+         self.moge_model.eval()
+@@ -822,8 +822,9 @@ class PanoramaMemoryBank:
+         rank0_log(f"Initializing SAM3 Model...")
+         if sam3_model is None or sam3_processor is None:
+             from transformers import Sam3VideoModel, Sam3VideoProcessor
+-            self.sam3_model = Sam3VideoModel.from_pretrained("facebook/sam3").to(device, dtype=torch.bfloat16)
+-            self.sam3_processor = Sam3VideoProcessor.from_pretrained("facebook/sam3")
++            sam3_repo_id = os.environ.get("SAM3_REPO_ID", "facebook/sam3")
++            self.sam3_model = Sam3VideoModel.from_pretrained(sam3_repo_id, local_files_only=os.path.isdir(sam3_repo_id)).to(device, dtype=torch.bfloat16)
++            self.sam3_processor = Sam3VideoProcessor.from_pretrained(sam3_repo_id, local_files_only=os.path.isdir(sam3_repo_id))
+         else:
+             self.sam3_model = sam3_model
+             self.sam3_processor = sam3_processor
+@@ -1038,6 +1039,31 @@ class PanoramaMemoryBank:
+         """
+         assert tar_w2cs_full.shape[0] == tar_Ks_full.shape[0] == len(gen_frames)
+
++        # WorldStereo's 480P model emits 832x480 frames, while the rendered
++        # panorama memory bank can use a different resolution (for example
++        # 1280x720).  Every frame in ref_frames must have an identical shape:
++        # retrieval later concatenates original and generated references.
++        # Match generated frames to the camera/memory-bank resolution here so
++        # both freshly generated videos and --skip_exist resume paths behave
++        # consistently.
++        expected_size = (self.image_width, self.image_height)
++        resized_count = 0
++        normalized_frames = []
++        for frame in gen_frames:
++            if not isinstance(frame, Image.Image):
++                frame = Image.fromarray(np.asarray(frame))
++            frame = frame.convert("RGB")
++            if frame.size != expected_size:
++                frame = frame.resize(expected_size, Image.Resampling.LANCZOS)
++                resized_count += 1
++            normalized_frames.append(frame)
++        gen_frames = normalized_frames
++        if resized_count and self.rank == 0:
++            rank0_log(
++                f"Resized {resized_count} generated memory frames to "
++                f"{self.image_width}x{self.image_height} for {view_id}/{traj_id}."
++            )
++
+         # Downsample frames that need updates in the memory bank, skipping the first frame.
+         nframe = len(gen_frames)
+         indices = sample_align_nframe(nframe, self.align_nframe)
+@@ -1136,6 +1162,7 @@ class PanoramaMemoryBank:
+                     "--input_path", f"{self.world_mirror_dir}/images",
+                     "--prior_cam_path", f"{self.world_mirror_dir}/cameras.json",
+                     "--strict_output_path", f"{self.world_mirror_dir}/results",
++                    "--pretrained_model_name_or_path", os.environ.get("WORLDMIRROR_MODEL_PATH", "tencent/HY-World-2.0"),
+                     "--target_size", "832",
+                     "--log_time",
+                     "--no_interactive",
+@@ -1881,4 +1908,4 @@ class PanoramaMemoryBank:
+                 temp_pcd = trimesh.PointCloud(vertices=temp_points, colors=temp_colors)
+                 temp_pcd.export(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/pointclouds/{view_id}-{traj_id}-pcd.ply")
+
+-        dist.barrier()
+\ No newline at end of file
++        dist.barrier()
+diff --git a/hyworld2/worldgen/src/sp_utils/communications.py b/hyworld2/worldgen/src/sp_utils/communications.py
+index e03d1c2..fd87394 100755
+--- a/hyworld2/worldgen/src/sp_utils/communications.py
++++ b/hyworld2/worldgen/src/sp_utils/communications.py
+@@ -256,11 +256,23 @@ class _AllGather(torch.autograd.Function):
+
+         ctx.input_size = input_size[dim]
+
+-        tensor_list = [torch.empty(sizes[i], dtype=input_.dtype, device=input_.device) for i in range(world_size)]
++        # v9.19.19: 本机 NCCL 2.26.2 上旧式 dist.all_gather(tensor_list, ...) 在 ~800 KB 以上会
++        # 触发 CUDA 非法访存（8 KB 正常、800 KB 必崩，且同尺寸的 all_gather_into_tensor 正常）。
++        # 这里改用 all_gather_into_tensor，再按各 rank 的实际形状拼回，语义完全一致。
+         input_ = input_.contiguous()
+-        dist.all_gather(tensor_list, input_, group=group)
+-
+-        output = torch.cat(tensor_list, dim=dim)
++        flat = input_.reshape(-1)
++        src_dtype, src_dev = flat.dtype, flat.device
++        if src_dtype not in (torch.float32, torch.float16, torch.bfloat16):
++            flat = flat.to(torch.float32)
++        n_per = flat.numel()
++        buf = torch.empty(n_per * world_size, dtype=flat.dtype, device=src_dev)
++        dist.all_gather_into_tensor(buf, flat, group=group)
++        chunks = buf.reshape(world_size, n_per)
++        pieces = []
++        for i in range(world_size):
++            piece = chunks[i].reshape(sizes[i]).to(src_dtype)
++            pieces.append(piece)
++        output = torch.cat(pieces, dim=dim)
+         return output
+
+     @staticmethod
+diff --git a/hyworld2/worldgen/src/sp_utils/parallel_states.py b/hyworld2/worldgen/src/sp_utils/parallel_states.py
+index 0b9e2ba..17f87c2 100755
+--- a/hyworld2/worldgen/src/sp_utils/parallel_states.py
++++ b/hyworld2/worldgen/src/sp_utils/parallel_states.py
+@@ -46,10 +46,20 @@ class ParallelDims:
+
+     @property
+     def sp_enabled(self):
++        # v9.19.19: 本机（RTX 5090 + 595.71.05 open 驱动）上 GPU 间 P2P 关闭，NCCL 走 SHM 传输，
++        # 1 MB 以上的任何集合通信都会 CUDA 非法访存；只有 <256 KB 的低延迟路径可用。
++        # 因此禁止序列并行，改由 FSDP 双卡分片（分片只需小张量元数据），四卡时并行训多个世界。
++        if os.environ.get("HY2_DISABLE_SP") == "1":
++            return False
+         return self.sp > 1
+
+     @property
+     def sp_group(self):
++        # v9.19.19: 本机 NCCL 2.26.2 上，由 init_device_mesh 新建的 NCCL 子组在 ~800 KB 以上的
++        # all_gather 会触发 CUDA 非法访存（同尺寸在默认组上正常）。我们的用法里 dp 维度恒为 1，
++        # 子组与默认组等价，所以直接返回默认组，彻底避开子组缺陷。
++        if self.world_size == self.sp:
++            return None
+         return self.world_mesh['sp'].get_group()
+
+     @property
+diff --git a/hyworld2/worldgen/src/vae_utils.py b/hyworld2/worldgen/src/vae_utils.py
+index d123917..feb6192 100644
+--- a/hyworld2/worldgen/src/vae_utils.py
++++ b/hyworld2/worldgen/src/vae_utils.py
+@@ -21,6 +21,18 @@ def retrieve_latents(encoder_output: torch.Tensor, generator: Optional[torch.Gen
+
+
+
++def _ensure_vae_device(vae, images):
++    """v9.19.19：VAE 平时在 CPU（fp32 之外还有零散 fp32 参数），用到时搬到卡上并统一成输入精度。"""
++    inner = getattr(vae, "_inner", vae)
++    try:
++        p0 = next(inner.parameters())
++    except (StopIteration, AttributeError):
++        return
++    want_dtype = images.dtype if images.dtype in (torch.float16, torch.bfloat16) else p0.dtype
++    if p0.device != images.device or p0.dtype != want_dtype:
++        inner.to(device=images.device, dtype=want_dtype)
++
++
+ def keyframe_vae_encode(vae, images, rescale=True, use_compile=False, compile_mode="default"): # supports multi-GPU parallelism
+     """
+     Encode images to latents using VAE.
+@@ -36,6 +48,7 @@ def keyframe_vae_encode(vae, images, rescale=True, use_compile=False, compile_mo
+         frame_latents: Encoded latents tensor (b, c, f, h, w)
+     """
+     global _compiled_vae_encode_cache
++    _ensure_vae_device(vae, images)
+     vae_config = vae.config
+     # images: (b, c, f, h, w)
+     assert images.dim() == 5
+diff --git a/hyworld2/worldgen/traj_generate.py b/hyworld2/worldgen/traj_generate.py
+index 20516c2..62f240a 100755
+--- a/hyworld2/worldgen/traj_generate.py
++++ b/hyworld2/worldgen/traj_generate.py
+@@ -81,6 +81,25 @@ SAM3_REPO_ID = "facebook/sam3"
+ MOGE_ID = "Ruicheng/moge-2-vitl-normal"
+
+
++def resolve_local_checkpoint(env_var, required_files, subfolder=None):
++    """Return a configured local checkpoint directory when it is complete."""
++    repo_root = os.environ.get(env_var, "").strip()
++    if not repo_root:
++        return None
++
++    checkpoint_dir = os.path.join(repo_root, subfolder) if subfolder else repo_root
++    missing_files = [
++        filename
++        for filename in required_files
++        if not os.path.exists(os.path.join(checkpoint_dir, filename))
++    ]
++    if missing_files:
++        raise FileNotFoundError(
++            f"Local checkpoint from ${env_var} is incomplete at {checkpoint_dir}: {missing_files}"
++        )
++    return checkpoint_dir
++
++
+ def resolve_hf_checkpoint(repo_id, allow_patterns=None, subfolder=None, required_files=None):
+     """Download a Hugging Face model to the local cache and return its usable path."""
+     from huggingface_hub import snapshot_download
+@@ -99,6 +118,13 @@ def resolve_hf_checkpoint(repo_id, allow_patterns=None, subfolder=None, required
+
+
+ def resolve_zim_checkpoint():
++    local_checkpoint = resolve_local_checkpoint(
++        "NAVER_IV_ZIM_ANYTHING_VITL_PATH",
++        required_files=["encoder.onnx", "decoder.onnx"],
++        subfolder=ZIM_SUBFOLDER,
++    )
++    if local_checkpoint:
++        return local_checkpoint
+     return resolve_hf_checkpoint(
+         ZIM_REPO_ID,
+         allow_patterns=[f"{ZIM_SUBFOLDER}/*"],
+@@ -108,6 +134,12 @@ def resolve_zim_checkpoint():
+
+
+ def resolve_gd_checkpoint():
++    local_checkpoint = resolve_local_checkpoint(
++        "IDEA_RESEARCH_GROUNDING_DINO_TINY_PATH",
++        required_files=["config.json", "preprocessor_config.json", "model.safetensors"],
++    )
++    if local_checkpoint:
++        return local_checkpoint
+     return resolve_hf_checkpoint(
+         GD_REPO_ID,
+         allow_patterns=["*.json", "*.txt", "model.safetensors"],
+@@ -200,12 +232,13 @@ if __name__ == '__main__':
+     zim_predictor = build_zim_model("vit_l", resolve_zim_checkpoint(), device=device)
+     gd_processor, gd_model = build_gd_model(resolve_gd_checkpoint(), device=device)
+
+-    depth_model = MoGeModel.from_pretrained(MOGE_ID).to(device).eval()
++    depth_model = MoGeModel.from_pretrained(os.environ.get("MOGE_MODEL_ID", MOGE_ID)).to(device).eval()
+
+     # VLM & SAM3
+     client = OpenAI(api_key="EMPTY", base_url=f"http://{LLM_ADDR}:{LLM_PORT}/v1")
+-    sam3_model = Sam3Model.from_pretrained("facebook/sam3").to(device)
+-    sam3_processor = Sam3Processor.from_pretrained("facebook/sam3")
++    sam3_repo_id = os.environ.get("SAM3_REPO_ID", SAM3_REPO_ID)
++    sam3_model = Sam3Model.from_pretrained(sam3_repo_id).to(device)
++    sam3_processor = Sam3Processor.from_pretrained(sam3_repo_id)
+     print("Models Initializing over.")
+
+     # Near-view rotations used by regular trajectory generation.
+diff --git a/hyworld2/worldgen/traj_render.py b/hyworld2/worldgen/traj_render.py
+index d3ad35e..5ce4d8a 100755
+--- a/hyworld2/worldgen/traj_render.py
++++ b/hyworld2/worldgen/traj_render.py
+@@ -45,6 +45,7 @@ if __name__ == '__main__':
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--target_path", default=None, type=str, help="target path")
+     parser.add_argument("--seed", default=1024, type=int, help="random seed for reproducibility")
++    parser.add_argument("--skip_exist", action="store_true", help="skip trajectories with both rendered videos present")
+     # Multi-node sharding params.
+     parser.add_argument("--node_rank", type=int, default=0, help="local rank for multi-node")
+     parser.add_argument("--node_size", type=int, default=1, help="world size for multi-node")
+@@ -95,6 +96,9 @@ if __name__ == '__main__':
+         for traj_path in tqdm(traj_list, desc="Rendering Trajectories...", disable=rank != 0):
+             if not os.path.exists(f"{traj_path}/camera.json"):
+                 continue
++            if (args.skip_exist and os.path.exists(f"{traj_path}/render.mp4")
++                    and os.path.exists(f"{traj_path}/render_mask.mp4")):
++                continue
+
+             with open(f"{traj_path}/camera.json", "r") as f:
+                 camera_info = json.load(f)
+diff --git a/hyworld2/worldgen/video_gen.py b/hyworld2/worldgen/video_gen.py
+index 6b42100..5483fb4 100755
+--- a/hyworld2/worldgen/video_gen.py
++++ b/hyworld2/worldgen/video_gen.py
+@@ -1,5 +1,6 @@
+ import argparse
+ import gc
++import hashlib
+ import json
+ import os
+ from glob import glob
+@@ -19,12 +20,145 @@ from src.data_utils import sort_trajs, load_mutli_traj_dataset
+ from src.general_utils import set_seed, load_video, rank0_log, Timer
+ from src.retrieval_wm import PanoramaMemoryBank
+ from src.sp_utils.parallel_states import initialize_parallel_state
++from models.pipelines._pipeline_common import prompt_clean
+
+ os.environ["TOKENIZERS_PARALLELISM"] = "false"
+ timer = Timer()
+
+-SAM3_REPO_ID = "facebook/sam3"
+-MOGE_ID = "Ruicheng/moge-2-vitl-normal"
++SAM3_REPO_ID = os.environ.get("SAM3_REPO_ID", "facebook/sam3")
++MOGE_ID = os.environ.get("MOGE_MODEL_ID", "Ruicheng/moge-2-vitl-normal")
++WORLDSTEREO_ID = os.environ.get("WORLDSTEREO_REPO_ID", "hanshanxue/WorldStereo")
++
++TRAJECTORY_AFFECT_PROMPTS = {
++    "amusement": (
++        "Across the entire camera trajectory, preserve the same clearly playful and amusing atmosphere "
++        "and the visible interactive activity objects from the source scene; do not neutralize or replace them."
++    ),
++    "contentment": (
++        "Across the entire camera trajectory, preserve the same calm, comfortable, settled and contented atmosphere "
++        "and the visible rest-oriented objects from the source scene; do not neutralize or replace them."
++    ),
++}
++
++
++def filter_render_list_by_allowlist(render_list, allowlist_path, scene):
++    """按 V13.0 轨迹清单筛选输入，同时保持 HY 原始生成次序。"""
++    if not allowlist_path:
++        return render_list
++    with open(allowlist_path, "r", encoding="utf-8") as handle:
++        payload = json.load(handle)
++    selected = payload.get("selected_trajectories")
++    if not isinstance(selected, list) or not selected or not all(isinstance(item, str) for item in selected):
++        raise ValueError("轨迹 allowlist 缺少非空 selected_trajectories")
++    declared_scene = payload.get("scene_dir")
++    if declared_scene and os.path.realpath(declared_scene) != os.path.realpath(scene):
++        raise ValueError("轨迹 allowlist 与当前 scene_dir 不一致")
++    selected_set = set(selected)
++    filtered = []
++    for render_path in render_list:
++        view_id, traj_id = render_path.split('/')[-3], render_path.split('/')[-2]
++        if f"{view_id}/{traj_id}" in selected_set:
++            filtered.append(render_path)
++    if not filtered:
++        raise ValueError("轨迹 allowlist 未命中任何 HY render.mp4")
++    missing = sorted(selected_set.difference(
++        {f"{path.split('/')[-3]}/{path.split('/')[-2]}" for path in filtered}
++    ))
++    if missing:
++        raise ValueError(f"轨迹 allowlist 包含不存在或无效的轨迹：{missing}")
++    return filtered
++
++
++def apply_trajectory_affect_prompt(meta_data, emotion):
++    """把用户目标情感加入 WorldStereo 的新视角生成提示，而不引入 affect mode。"""
++    if not emotion:
++        return meta_data
++    if emotion not in TRAJECTORY_AFFECT_PROMPTS:
++        raise ValueError(f"不支持的轨迹情感：{emotion}")
++    updated = dict(meta_data)
++    base_prompt = str(updated.get("prompt") or "").strip()
++    updated["prompt"] = f"{base_prompt} {TRAJECTORY_AFFECT_PROMPTS[emotion]}".strip()
++    return updated
++
++
++def tensor_fingerprint_for_condition_audit(value):
++    """为条件通路审计记录张量摘要，避免把完整隐变量写入磁盘。"""
++    if value is None:
++        return None
++    tensor = value.detach()
++    floating = tensor.to(dtype=torch.float32, device="cpu").clone().contiguous()
++    raw = floating.numpy().tobytes()
++    return {
++        "shape": list(tensor.shape),
++        "dtype": str(tensor.dtype),
++        "sha256": hashlib.sha256(raw).hexdigest(),
++        "mean": float(floating.mean().item()),
++        "std": float(floating.std(unbiased=False).item()),
++        "l2": float(torch.linalg.vector_norm(floating).item()),
++    }
++
++
++def build_condition_audit_before_inference(worldstereo, prompt):
++    """按 DMD 实际 512 token 口径审计提示词、截断与首个 Transformer 输入。"""
++    cleaned = prompt_clean(str(prompt))
++    full = worldstereo.pipeline.tokenizer(
++        [cleaned],
++        padding=False,
++        truncation=False,
++        add_special_tokens=True,
++        return_attention_mask=True,
++        return_tensors="pt",
++    )
++    used = worldstereo.pipeline.tokenizer(
++        [cleaned],
++        padding="max_length",
++        max_length=512,
++        truncation=True,
++        add_special_tokens=True,
++        return_attention_mask=True,
++        return_tensors="pt",
++    )
++    active = int(used.attention_mask[0].sum().item())
++    token_ids = used.input_ids[0, :active].contiguous()
++    audit = {
++        "comment_zh": "WorldStereo DMD 条件通路审计：提示经 UMT5 tokenizer 与 text encoder 后进入 Transformer。",
++        "prompt": cleaned,
++        "prompt_sha256": hashlib.sha256(cleaned.encode("utf-8")).hexdigest(),
++        "tokenization": {
++            "full_token_count": int(full.attention_mask[0].sum().item()),
++            "used_token_count": active,
++            "max_sequence_length": 512,
++            "truncated": bool(int(full.attention_mask[0].sum().item()) > 512),
++            "active_token_ids_sha256": hashlib.sha256(token_ids.numpy().tobytes()).hexdigest(),
++            "visible_tail_text": worldstereo.pipeline.tokenizer.decode(
++                token_ids[-min(active, 64):], skip_special_tokens=True
++            ),
++        },
++        "first_transformer_call": None,
++    }
++
++    def _capture_first_transformer_call(module, args, kwargs, output):
++        """只捕获第一步，验证固定噪声输入相同而条件与模型预测不同。"""
++        if audit["first_transformer_call"] is not None:
++            return
++        first_output = output[0] if isinstance(output, (tuple, list)) else output
++        audit["first_transformer_call"] = {
++            "hidden_states": tensor_fingerprint_for_condition_audit(kwargs.get("hidden_states")),
++            "render_latent": tensor_fingerprint_for_condition_audit(kwargs.get("render_latent")),
++            "reference_latent": tensor_fingerprint_for_condition_audit(kwargs.get("reference_latent")),
++            "camera_embedding": tensor_fingerprint_for_condition_audit(kwargs.get("camera_embedding")),
++            "timestep": tensor_fingerprint_for_condition_audit(kwargs.get("timestep")),
++            "encoder_hidden_states": tensor_fingerprint_for_condition_audit(
++                kwargs.get("encoder_hidden_states")
++            ),
++            "noise_prediction": tensor_fingerprint_for_condition_audit(first_output),
++        }
++
++    hook = worldstereo.pipeline.transformer.register_forward_hook(
++        _capture_first_transformer_call,
++        with_kwargs=True,
++    )
++    return audit, hook
+
+ if __name__ == '__main__':
+     # == parse configs ==
+@@ -42,6 +176,10 @@ if __name__ == '__main__':
+     parser.add_argument("--fsdp", action="store_true", help="Enable FSDP model sharding")
+     parser.add_argument("--skip_exist", action="store_true", help="skip existing videos")
+     parser.add_argument("--seed", default=1024, type=int, help="Random seed")
++    parser.add_argument("--trajectory_allowlist", default=None, type=str, help="Optional trajectory selection JSON")
++    parser.add_argument("--trajectory_emotion", default=None, choices=sorted(TRAJECTORY_AFFECT_PROMPTS), help="Optional trajectory affect condition")
++    parser.add_argument("--skip_worldmirror", action="store_true", help="Skip WorldMirror/alignment for trajectory-only controlled evaluation")
++    parser.add_argument("--condition_audit_dir", default=None, type=str, help="Optional directory for prompt and first-step condition audit JSON")
+
+     args = parser.parse_args()
+
+@@ -76,8 +214,30 @@ if __name__ == '__main__':
+
+     # == setup models ==
+     # Note: FP8 quantization is done INSIDE init_wan_from_cfg, BEFORE FSDP sharding
+-    moge_model = MoGeModel.from_pretrained(MOGE_ID).to(device)
+-    sam3_model = Sam3VideoModel.from_pretrained(SAM3_REPO_ID).to(device, dtype=torch.bfloat16)
++    # v9.19.19: 32 GB 卡上 14B 主干已经很紧。MoGe/SAM3 只在内存库条目过多、需要补深度
++    # 与天空分割时才用，所以在 CPU 上建好、真正用到时再搬上卡；不用时它们不占显存。
++    _lazy_aux = os.environ.get("HY2_LAZY_MOGE_SAM3", "0") == "1"
++    if _lazy_aux:
++        moge_model = MoGeModel.from_pretrained(MOGE_ID)
++        sam3_model = Sam3VideoModel.from_pretrained(SAM3_REPO_ID, dtype=torch.bfloat16)
++        _moge_dev, _sam3_dev = {"d": "cpu"}, {"d": "cpu"}
++        _orig_moge_infer, _orig_sam3_forward = moge_model.infer, sam3_model.forward
++
++        def _moge_infer(*a, **k):
++            if _moge_dev["d"] != str(device):
++                moge_model.to(device); _moge_dev["d"] = str(device)
++            return _orig_moge_infer(*a, **k)
++
++        def _sam3_forward(*a, **k):
++            if _sam3_dev["d"] != str(device):
++                sam3_model.to(device); _sam3_dev["d"] = str(device)
++            return _orig_sam3_forward(*a, **k)
++
++        moge_model.infer = _moge_infer
++        sam3_model.forward = _sam3_forward
++    else:
++        moge_model = MoGeModel.from_pretrained(MOGE_ID).to(device)
++        sam3_model = Sam3VideoModel.from_pretrained(SAM3_REPO_ID).to(device, dtype=torch.bfloat16)
+     sam3_processor = Sam3VideoProcessor.from_pretrained(SAM3_REPO_ID)
+     rank0_log("Model init over...")
+
+@@ -86,7 +246,7 @@ if __name__ == '__main__':
+
+     # == Video Generation Inference ==
+     worldstereo = WorldStereo.from_pretrained(
+-        "hanshanxue/WorldStereo",
++        WORLDSTEREO_ID,
+         subfolder=args.model_type,
+         local_files_only=args.local_files_only,
+         sp_world_size=sp_size,
+@@ -124,8 +284,11 @@ if __name__ == '__main__':
+             # Generation order: (view*_up-->left-->right)-->wonder0,1,2...-->iter*
+             with timer.track("Sorting trajectories"):
+                 render_list = sort_trajs(f"{scene}/render_results")
++                render_list = filter_render_list_by_allowlist(render_list, args.trajectory_allowlist, scene)
+
+             rank0_log(f"Scene {scene.split('/')[-1]}: {len(render_list)} renderings found.")
++            if args.trajectory_allowlist:
++                rank0_log(f"Trajectory allowlist applied: {args.trajectory_allowlist}")
+
+             if os.path.exists(f"{scene}/render_results/generation_bank_{args.model_type}/aligned_pcd.ply") and args.skip_exist:
+                 rank0_log(f"Scene {scene.split('/')[-1]}: aligned_pcd.ply exists, skip.")
+@@ -139,7 +302,30 @@ if __name__ == '__main__':
+                                                  sam3_model=sam3_model, sam3_processor=sam3_processor, results_name=args.model_type, valid_threshold=0.15, pts_num=args.downsampled_pts,
+                                                  kb_anomaly_percentile=args.kb_anomaly_percentile, pcd_nb_neighbors=args.pcd_nb_neighbors, pcd_std_ratio=args.pcd_std_ratio)
+
++            # 只在显式打开时，每条轨迹开始前把检索库恢复成全景库。默认仍沿用原来的单向累积。
++            isolate_trajectory_memory = os.environ.get("HY2_ISOLATE_TRAJECTORY_MEMORY") == "1"
++            memory_snapshot = None
++            if isolate_trajectory_memory and memory_bank is not None:
++                memory_snapshot = {
++                    "ref_w2cs": memory_bank.ref_w2cs.detach().clone(),
++                    "ref_Ks": memory_bank.ref_Ks.detach().clone(),
++                    "ref_frames": list(memory_bank.ref_frames),
++                    "ref_depths": list(memory_bank.ref_depths),
++                    "fnames": list(memory_bank.fnames),
++                    "mem_size": memory_bank.mem_size,
++                    "align_start_index": memory_bank.align_start_index,
++                }
++                rank0_log("Isolating trajectory memory: each trajectory retrieves only the panorama bank.")
++
+             for render_path in render_list:
++                if memory_snapshot is not None:
++                    memory_bank.ref_w2cs = memory_snapshot["ref_w2cs"].detach().clone()
++                    memory_bank.ref_Ks = memory_snapshot["ref_Ks"].detach().clone()
++                    memory_bank.ref_frames = list(memory_snapshot["ref_frames"])
++                    memory_bank.ref_depths = list(memory_snapshot["ref_depths"])
++                    memory_bank.fnames = list(memory_snapshot["fnames"])
++                    memory_bank.mem_size = memory_snapshot["mem_size"]
++                    memory_bank.align_start_index = memory_snapshot["align_start_index"]
+                 with timer.track("[IO] Loading cameras"):
+                     view_id, traj_id = render_path.split('/')[-3], render_path.split('/')[-2]
+                     rank0_log(f"Scene {scene_name}: view: {view_id}, traj: {traj_id}.")
+@@ -174,6 +360,19 @@ if __name__ == '__main__':
+                 with timer.track("[IO] Loading meta inputs"):
+                     meta_data = load_mutli_traj_dataset(cfg=worldstereo.cfg, input_path=f"{scene}/render_results", output_path=f"{scene}/render_results",
+                                                         view_id=view_id, traj_id=traj_id, device=device, ref_index=ref_index, model_type=args.model_type, task_type="panorama")
++                    meta_data = apply_trajectory_affect_prompt(meta_data, args.trajectory_emotion)
++                    if rank == 0 and args.trajectory_emotion:
++                        with open(f"{scene}/render_results/{view_id}/{traj_id}/affect_condition.json", "w", encoding="utf-8") as handle:
++                            json.dump(
++                                {
++                                    "comment_zh": "V13.0 WorldStereo 轨迹情感保持条件；目标来自用户输入，不含 affect mode。",
++                                    "emotion": args.trajectory_emotion,
++                                    "prompt": meta_data["prompt"],
++                                },
++                                handle,
++                                ensure_ascii=False,
++                                indent=2,
++                            )
+
+                 # ==== Pipline Inputs ====
+                 pipeline_kwargs = {k: v for k, v in meta_data.items() if v is not None}
+@@ -189,9 +388,36 @@ if __name__ == '__main__':
+                 else:
+                     pipeline_kwargs["guidance_scale"] = 5.0
+
++                condition_audit = None
++                condition_audit_hook = None
++                if args.condition_audit_dir:
++                    condition_audit, condition_audit_hook = build_condition_audit_before_inference(
++                        worldstereo,
++                        pipeline_kwargs.get("prompt", ""),
++                    )
++
+                 # pipeline inference
+                 with timer.track("Video Model Inference"), torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast_dtype is not None):
+                     output = worldstereo.pipeline(**pipeline_kwargs).frames[0].float()
++                if condition_audit_hook is not None:
++                    condition_audit_hook.remove()
++                if condition_audit is not None and rank == 0:
++                    os.makedirs(args.condition_audit_dir, exist_ok=True)
++                    condition_audit.update(
++                        {
++                            "scene": scene_name,
++                            "view_id": view_id,
++                            "trajectory_id": traj_id,
++                            "model_type": args.model_type,
++                            "seed": args.seed,
++                        }
++                    )
++                    audit_path = os.path.join(
++                        args.condition_audit_dir,
++                        f"{scene_name}__{view_id}__{traj_id}.json",
++                    )
++                    with open(audit_path, "w", encoding="utf-8") as handle:
++                        json.dump(condition_audit, handle, ensure_ascii=False, indent=2)
+
+                 gc.collect()
+                 torch.cuda.empty_cache()
+@@ -210,7 +436,8 @@ if __name__ == '__main__':
+                     memory_bank.update_memory(gen_frames=gen_frames, tar_w2cs_full=tar_w2cs, tar_Ks_full=tar_Ks, view_id=view_id, traj_id=traj_id)
+                 dist.barrier()
+
+-            if memory_bank is not None:
++            # 轨迹级受控消融只比较 WorldStereo 视频时可跳过后续三维对齐；正式完整链仍执行原有 WorldMirror。
++            if memory_bank is not None and not args.skip_worldmirror:
+                 with timer.track("Run World Mirror"):
+                     memory_bank.apply_worldmirror(skip_exist=True)
+                 dist.barrier()
+@@ -224,6 +451,9 @@ if __name__ == '__main__':
+                     memory_bank.export_pcd(f"{memory_bank.root_path}/render_results/generation_bank_{args.model_type}", N_points=args.downsampled_pts)
+                 dist.barrier()
+
++            if memory_bank is not None and args.skip_worldmirror:
++                rank0_log("Skipping WorldMirror/alignment for trajectory-only controlled evaluation.")
++
+             if rank == 0:
+                 timer.summary()
+
+diff --git a/hyworld2/worldgen/world_gs_trainer.py b/hyworld2/worldgen/world_gs_trainer.py
+index cf23c70..6e43fb5 100755
+--- a/hyworld2/worldgen/world_gs_trainer.py
++++ b/hyworld2/worldgen/world_gs_trainer.py
+@@ -1086,9 +1086,12 @@ class Runner:
+             if cfg.pose_opt:
+                 camtoworlds = self.pose_adjust(camtoworlds, image_ids)
+
+-            # sh schedule
+-            # sh_degree_to_use = min(step // cfg.sh_degree_interval, cfg.sh_degree)
+-            sh_degree_to_use = cfg.sh_degree
++            # sh schedule: climb 0 -> sh_degree every sh_degree_interval steps
++            # (re-enabled for sharper view-dependent appearance when sh_degree > 0)
++            if cfg.sh_degree_interval > 0 and cfg.sh_degree > 0:
++                sh_degree_to_use = min(step // cfg.sh_degree_interval, cfg.sh_degree)
++            else:
++                sh_degree_to_use = cfg.sh_degree
+
+             # MaskGaussian: compute mask gate once per step, shared between render and loss
+             cur_mask_gate = None

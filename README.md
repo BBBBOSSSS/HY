@@ -1,3 +1,7 @@
+# EmoScene · HY-World 2.0
+
+[单图 → 情感全景 → 情感 3DGS → 指令编辑](emoscene/README.md) · [启动入口](emoscene/launch.sh) · [运行检查](emoscene/tests/smoke.sh)
+
 # HY2.0 Official-Route Pipeline
 
 This folder replaces the old MVGen / Matrix-style bridge. It uses the HY2.0 official world-generation route:

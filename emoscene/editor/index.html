@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>情感场景编辑</title>
+<style>
+:root{
+  --bg:#0e0f11; --panel:#16181b; --line:#25282d; --ink:#e9e6e1; --mute:#8b8f96; --dim:#5b6067;
+  --acc:#e8b36a; --acc2:#f0c98f; --ok:#7fc9a0; --bad:#e07a6a;
+  --r:14px;
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+button{font:inherit;color:inherit}
+.wrap{max-width:1320px;margin:0 auto;padding:22px 28px 60px}
+header{display:flex;align-items:center;gap:14px;margin-bottom:18px;flex-wrap:wrap}
+header h1{font-size:15px;font-weight:600;letter-spacing:.08em;margin:0;color:var(--ink)}
+header .sp{flex:1}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim);display:inline-block;margin-right:7px;vertical-align:1px}
+.dot.ready{background:var(--ok)} .dot.loading{background:var(--acc);animation:pulse 1.2s infinite} .dot.error{background:var(--bad)}
+@keyframes pulse{50%{opacity:.3}}
+#st{color:var(--mute);font-size:12.5px}
+select{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:6px 10px;font:inherit}
+
+.composer{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 14px 12px;display:grid;grid-template-columns:1fr auto;gap:12px;align-items:end}
+textarea{width:100%;min-height:52px;max-height:160px;resize:vertical;background:transparent;border:0;outline:0;color:var(--ink);font:16px/1.55 inherit;font-family:inherit;padding:4px 4px}
+textarea::placeholder{color:var(--dim)}
+.go{background:var(--acc);color:#1a1307;border:0;border-radius:11px;padding:11px 22px;font-weight:600;cursor:pointer;white-space:nowrap}
+.go:hover{background:var(--acc2)} .go:disabled{opacity:.45;cursor:default}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 2px 0}
+.stack{display:flex;align-items:center;gap:12px;margin:10px 2px 0;font-size:13px;color:var(--mute)}
+.stack label{display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--ink)}
+.stack input{accent-color:var(--acc)}
+.stack .chain{color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:760px}
+.stack .chain b{color:var(--acc2);font-weight:500}
+.stack .sp{flex:1}
+.warn{color:var(--acc);font-size:12.5px}
+.chip{border:1px solid var(--line);background:transparent;border-radius:99px;padding:5px 12px;color:var(--mute);cursor:pointer;font-size:13px}
+.chip:hover{color:var(--ink);border-color:#3a3e45}
+
+.progress{display:flex;gap:6px;margin:18px 0 14px;align-items:center;min-height:30px}
+.pill{font-size:12.5px;color:var(--dim);border:1px solid var(--line);border-radius:99px;padding:4px 11px;transition:.2s}
+.pill.on{color:#1a1307;background:var(--acc);border-color:var(--acc)}
+.pill.done{color:var(--ink);border-color:#3a3e45}
+.pill i{font-style:normal;color:var(--mute);margin-left:5px;font-size:11.5px}
+.pill.on i{color:#5a3f15}
+.progress .t{margin-left:auto;color:var(--mute);font-variant-numeric:tabular-nums;font-size:13px}
+.err{color:var(--bad);font-size:13px;margin:-4px 0 10px}
+
+.main{display:grid;grid-template-columns:1fr 300px;gap:18px}
+.viewer{position:relative;border-radius:var(--r);overflow:hidden;background:#000;aspect-ratio:1248/720;user-select:none;cursor:ew-resize;border:1px solid var(--line)}
+.viewer img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+.viewer .aft{clip-path:inset(0 0 0 var(--pos,50%))}
+.viewer .bar{position:absolute;top:0;bottom:0;left:var(--pos,50%);width:2px;margin-left:-1px;background:rgba(255,255,255,.85);box-shadow:0 0 12px rgba(0,0,0,.5)}
+.viewer .bar::after{content:"";position:absolute;top:50%;left:50%;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;background:rgba(14,15,17,.72);border:2px solid rgba(255,255,255,.85);backdrop-filter:blur(4px)}
+.tag{position:absolute;top:12px;font-size:12px;padding:3px 9px;border-radius:7px;background:rgba(14,15,17,.62);backdrop-filter:blur(6px);color:var(--ink)}
+.tag.l{left:12px} .tag.r{right:12px}
+.tag.r.pre{color:var(--acc)}
+.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--dim);font-size:14px}
+
+.ctl{display:flex;align-items:center;gap:14px;margin:12px 2px 0;color:var(--mute);font-size:13px}
+.ctl input[type=range]{width:220px;accent-color:var(--acc)}
+.ctl .sp{flex:1}
+.btn{background:transparent;border:1px solid var(--line);border-radius:9px;padding:6px 12px;cursor:pointer;color:var(--ink);font-size:13px;text-decoration:none}
+.btn:hover{border-color:#3a3e45} .btn:disabled{opacity:.4;cursor:default}
+
+.side{display:flex;flex-direction:column;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px}
+.card h3{margin:0 0 8px;font-size:12.5px;font-weight:500;color:var(--mute);display:flex;align-items:center;gap:8px}
+.card h3 .sp{flex:1}
+.card img{width:100%;border-radius:8px;display:block;background:#000}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{background:transparent;border:0;padding:2px 9px;font-size:12px;color:var(--mute);cursor:pointer}
+.seg button.on{background:#2a2d33;color:var(--ink)}
+.walk{position:relative;aspect-ratio:832/480;border-radius:8px;overflow:hidden;background:#000}
+.walk img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+
+details{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:8px 12px;margin-top:14px}
+details summary{cursor:pointer;color:var(--mute);font-size:12.5px}
+details .body{font-size:13px;color:var(--ink);padding:8px 0 4px}
+details .body li{margin:3px 0;color:#cfcac2}
+details .body b{color:var(--acc2);font-weight:500}
+.emo{display:grid;grid-template-columns:54px 1fr 92px;gap:6px 10px;align-items:center;font-size:12.5px}
+.emo .b{height:6px;border-radius:3px;background:#24272c;position:relative;overflow:hidden}
+.emo .b span{position:absolute;left:0;top:0;bottom:0;background:#4a4e56}
+.emo .b span.a{background:var(--acc);height:3px;top:auto}
+.emo .n{color:var(--mute);font-variant-numeric:tabular-nums;text-align:right}
+.emo .hl{color:var(--acc2)}
+
+.hist{margin-top:26px}
+.hist h4{margin:0 0 10px;font-size:12.5px;font-weight:500;color:var(--mute)}
+.strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px}
+.th{flex:0 0 172px;cursor:pointer;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:var(--panel)}
+.th:hover{border-color:#3a3e45} .th.cur{border-color:var(--acc)}
+.th img{width:100%;aspect-ratio:1248/720;object-fit:cover;display:block;background:#000}
+.th div{padding:6px 8px;font-size:12px;color:#cfcac2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:980px){.main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>情感场景编辑</h1>
+    <span id="st"><span class="dot"></span>连接中</span>
+    <span class="sp"></span>
+    <select id="scene" title="场景"></select>
+  </header>
+
+  <div class="composer">
+    <textarea id="text" placeholder="说出要改的东西和想要的感觉，例如：让墙壁更温馨；增强椅子的悲伤感" autofocus></textarea>
+    <button class="go" id="go">生成</button>
+  </div>
+  <div class="stack" id="stack">
+    <label><input type="checkbox" id="onTop" checked> 在当前结果上继续</label>
+    <span class="seg" id="plSeg" title="谁来写“改成什么样”"><button data-p="run8" class="on">run8 规划</button><button data-p="palette">调色板</button></span>
+    <span class="chain" id="chain">当前：原场景</span>
+    <span class="sp"></span>
+    <button class="btn" id="reset">从原场景开始</button>
+  </div>
+  <div class="chips" id="chips"></div>
+
+  <div class="progress" id="prog"></div>
+  <div class="err" id="err" hidden></div>
+
+  <div class="main">
+    <div>
+      <div class="viewer" id="viewer">
+        <img class="bef" id="bef" alt="">
+        <img class="aft" id="aft" alt="">
+        <div class="bar" id="bar" hidden></div>
+        <span class="tag l" id="tagL" hidden>上一步</span>
+        <span class="tag r" id="tagR" hidden>编辑后</span>
+        <div class="empty" id="empty">输入一句话，生成结果会出现在这里</div>
+      </div>
+      <div class="ctl">
+        <span>强度</span><input type="range" id="amt" min="0" max="100" value="100"><span id="amtv">100%</span>
+        <span class="seg" id="cmpSeg" hidden><button data-c="base" class="on">比上一步</button><button data-c="orig">比原场景</button></span>
+        <span class="sp"></span>
+        <button class="btn" id="again" disabled title="同一计划换一个随机种子">换一版</button>
+        <a class="btn" id="ply" href="#" hidden>下载 PLY</a>
+      </div>
+      <details id="planBox"><summary>编辑计划</summary><div class="body" id="plan"></div></details>
+      <details id="emoBox"><summary>情感读数</summary><div class="body" id="emo"></div></details>
+    </div>
+    <div class="side">
+      <div class="card"><h3><span id="sideT">编辑区域</span><span class="sp"></span><span class="seg" id="sideSeg"><button data-s="region" class="on">区域</button><button data-s="raw2d">二维</button></span></h3><img id="raw2d" alt=""><div class="warn" id="miss" hidden></div></div>
+      <div class="card">
+        <h3>正面漫游<span class="sp"></span><span class="seg" id="walkSeg"><button data-w="before">前</button><button data-w="after" class="on">后</button></span></h3>
+        <div class="walk"><img id="walk" alt=""></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hist"><h4>历史</h4><div class="strip" id="strip"></div></div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const STAGES = ['加载', '理解', '定位', '二维编辑', '三维写入', '渲染'];
+const STAGES_R8 = ['加载', '理解', '定位', 'run8 规划', '二维编辑', '三维写入', '渲染'];
+const EXAMPLES = ['让墙壁更温馨', '增强椅子的悲伤感', '墙面更让人敬畏', '地板更让人兴奋', '天花板更阴森恐怖', '让地面更俏皮有趣', '墙壁更压抑、让人火大'];
+const ZH = { amusement: '愉悦', awe: '敬畏', contentment: '满足', excitement: '兴奋', anger: '愤怒', disgust: '厌恶', fear: '恐惧', sadness: '悲伤' };
+let cur = null, head = null, poll = null, t0 = 0, walkSide = 'after', walkFrames = { before: [], after: [] }, wi = 0, tick = null;
+let cmp = 'base', sideMode = 'region', warmed = false, planner = 'run8';
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function api(p, opt) { const r = await fetch(p, opt); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+
+function chips() {
+  $('#chips').innerHTML = '';
+  for (const e of EXAMPLES) {
+    const b = document.createElement('button'); b.className = 'chip'; b.textContent = e;
+    b.onclick = () => { $('#text').value = e; $('#text').focus(); }; $('#chips').appendChild(b);   // fill only; 生成 submits
+  }
+}
+
+function setHead(j) {          // the result the next edit stacks on
+  head = j && j.status === 'done' ? j : null;
+  const ch = head ? (head.chain || [head.text]) : [];
+  $('#chain').innerHTML = head ? '当前：原场景 → ' + ch.map(t => `<b>${esc(t)}</b>`).join(' → ') : '当前：原场景';
+  $('#reset').disabled = !head;
+}
+
+async function status() {
+  try {
+    const s = await api('/api/status');
+    const st = s.state || '';
+    const cls = (st === 'ready' || st === 'parked') ? 'ready' : (st === 'no_gpu' || st.startsWith('idle')) ? '' : st === 'error' ? 'error' : 'loading';
+    const txt = st === 'no_gpu' ? '无卡预览模式（GPU 已释放）' : st === 'ready' ? '就绪' + (s.mode ? ` · ${s.mode}` : '') : st === 'parked' ? '就绪 · 模型在内存，生成时约 1 秒上卡'
+      : st.startsWith('idle') ? '模型已释放，正在预加载…' : st === 'error' ? '启动失败' : '模型加载中（约 50 秒）';
+    if (st.startsWith('idle') && !warmed && !s.no_gpu) { warmed = true; api('/api/warm', { method: 'POST' }).catch(() => { }); }
+    $('#st').innerHTML = `<span class="dot ${cls}"></span>${txt}`;
+    const sel = $('#scene');
+    if (sel.options.length !== (s.scenes || []).length) {
+      const keep = sel.value || s.scene || 'scene';
+      sel.innerHTML = (s.scenes || []).map(n => `<option ${n === keep ? 'selected' : ''}>${n}</option>`).join('');
+    }
+  } catch (e) { $('#st').innerHTML = '<span class="dot error"></span>服务未连接'; }
+}
+
+function progress(j) {
+  const T = j.timing || {}; const SS = j.planner === 'run8' && !j.change_ov ? STAGES_R8 : STAGES; const idx = SS.indexOf(j.stage);
+  $('#prog').innerHTML = SS.map((s, i) => {
+    const c = j.status === 'done' ? 'done' : (i < idx ? 'done' : i === idx ? 'on' : '');
+    const t = T[s] != null ? `<i>${T[s]}s</i>` : '';
+    return `<span class="pill ${c}">${s}${t}</span>`;
+  }).join('') + `<span class="t" id="tt"></span>`;
+  const el = $('#tt');
+  if (j.status === 'done') el.textContent = `共 ${T['总计']}s`;
+  else if (j.status === 'queued') el.textContent = '排队中';
+}
+
+function setCompare(j) {
+  const stacked = !!j.base_img;
+  $('#cmpSeg').hidden = !stacked;
+  const before = (stacked && cmp === 'base') ? j.base_img : (j.before || null);
+  const after = j.after || j.target || null, provisional = !j.after && !!j.target;
+  $('#empty').hidden = !!before;
+  if (before && $('#bef').dataset.src !== before) { $('#bef').src = before; $('#bef').dataset.src = before; }
+  if (after) { if ($('#aft').dataset.src !== after) { $('#aft').src = after; $('#aft').dataset.src = after; } }
+  else { $('#aft').removeAttribute('src'); $('#aft').dataset.src = ''; }
+  const both = !!(before && after);
+  $('#bar').hidden = !both; $('#tagL').hidden = !both; $('#tagR').hidden = !both;
+  $('#tagL').textContent = (stacked && cmp === 'base') ? '上一步' : '原场景';
+  $('#tagR').textContent = provisional ? '二维预览' : '编辑后'; $('#tagR').classList.toggle('pre', !!provisional);
+}
+
+function setSide(j) {
+  const src = sideMode === 'region' ? (j.region || j.raw2d) : (j.raw2d || j.region);
+  $('#sideT').textContent = sideMode === 'region' ? '编辑区域' : '二维编辑';
+  if (src) $('#raw2d').src = src; else $('#raw2d').removeAttribute('src');
+  const m = j.missing || [];
+  $('#miss').hidden = !m.length; $('#miss').textContent = m.length ? '画面里没找到：' + m.join('、') : '';
+}
+
+function setWalk(j) {
+  walkFrames.before = j.frames_before || []; walkFrames.after = j.frames_after || [];
+  for (const u of [...walkFrames.before, ...walkFrames.after]) { const im = new Image(); im.src = u; }
+  if (!tick) tick = setInterval(() => {
+    const fr = walkFrames[walkSide].length ? walkFrames[walkSide] : walkFrames.before;
+    if (!fr.length) return; wi = (wi + 1) % fr.length; $('#walk').src = fr[wi];
+  }, 120);
+}
+
+function bars(b, a, hlSet) {
+  return `<div class="emo">` + Object.keys(b).map(l => {
+    const hl = hlSet.has(l) ? 'hl' : '';
+    return `<span class="${hl}">${ZH[l] || l}</span><span class="b"><span style="width:${b[l] * 100}%"></span><span class="a" style="width:${a[l] * 100}%"></span></span>` +
+      `<span class="n ${hl}">${(b[l] * 100).toFixed(0)} → ${(a[l] * 100).toFixed(0)}</span>`;
+  }).join('') + `</div>`;
+}
+
+function plan(j) {
+  const p = j.plan; if (!p) { $('#plan').innerHTML = ''; $('#emo').innerHTML = ''; return; }
+  const items = j.found || p.items || [];
+  const r8 = j.run8 || [];
+  let srcTag = `<div style="color:var(--mute);font-size:12px;margin-bottom:4px">规划：${j.planner === 'run8' ? 'run8 编辑计划模型' : '调色板（手写）'}${j.run8_fallback ? '（run8 全部 keep，已回退调色板）' : ''}</div>`;
+  for (const r of r8) {
+    srcTag += `<div style="font-size:12px;margin:2px 0 8px"><div style="color:var(--mute)">run8 看到的结构：${esc(r.structure)}　现状：${esc(r.current)}</div>` +
+      (r.candidates || []).map(c => `<div style="color:${c.chosen ? 'var(--acc2)' : '#cfcac2'}">${c.chosen ? '✓' : '·'} ${esc(c.text)}${c.score != null ? `　<span style="color:var(--mute)">${ZH[r.emotion] || r.emotion} ${(c.score * 100).toFixed(1)}%</span>` : ''}</div>`).join('') + `</div>`;
+  }
+  $('#plan').innerHTML = srcTag + (p.summary_zh && !r8.length ? `<div>${esc(p.summary_zh)}</div>` : '') +
+    `<ul>${items.map(it => `<li><b>${esc(it.target_zh || it.target)}</b>（${esc(it.target)}）→ ${ZH[it.emotion] || ZH[p.emotion] || ''}：${esc(it.change)}</li>`).join('')}</ul>` +
+    (j.reset_px ? `<div style="color:var(--mute);font-size:12px">该区域之前的${(j.reset_from || []).map(l => ZH[l] || '编辑').join('、')}样子已替换，从原场景重新编辑</div>` : '') +
+    (j.prompt ? `<div style="color:var(--mute);font-size:12px">${esc(j.prompt)}</div>` : '');
+  const e = j.emotions; if (!e) { $('#emo').innerHTML = ''; return; }
+  const hl = new Set(items.map(it => it.emotion || p.emotion));
+  let h = '';
+  if (e.local_before) h += `<div style="color:var(--mute);margin:2px 0 6px">编辑区域（裁剪）：上一步 → 编辑后</div>` + bars(e.local_before, e.local_after, hl);
+  h += `<div style="color:var(--mute);margin:12px 0 6px">整幅画面：上一步 → 编辑后</div>` + bars(e.before, e.after, hl);
+  if (j.far_max != null) h += `<div style="color:var(--mute);margin-top:10px">区域外（>12 px）最大变化 ${(j.far_max * 255).toFixed(1)}/255</div>`;
+  $('#emo').innerHTML = h;
+}
+
+function show(j) {
+  cur = j; progress(j);
+  $('#err').hidden = j.status !== 'error'; if (j.status === 'error') $('#err').textContent = '出错：' + (j.error || '');
+  setCompare(j); setSide(j); setWalk(j); plan(j); applyAmt();
+  $('#again').disabled = !(j.status === 'done' && j.plan);
+  $('#ply').hidden = j.status !== 'done'; $('#ply').href = `/api/job/${j.id}/ply`;
+  const busy = j.status === 'queued' || j.status === 'running';
+  $('#go').disabled = busy; $('#go').textContent = busy ? '生成中…' : '生成';
+  $('#empty').textContent = j.status === 'queued' ? '排队中…'
+    : busy ? ((j.stage === '加载' && j.loading_models) ? '正在加载模型（闲置太久后首次约 50 秒）…' : `正在${j.stage || '准备'}…`)
+    : '输入一句话，生成结果会出现在这里';
+  document.querySelectorAll('.th').forEach(t => t.classList.toggle('cur', t.dataset.id === j.id));
+}
+
+function watch(id) {
+  clearInterval(poll); t0 = Date.now();
+  const step = async () => {
+    try {
+      const j = await api('/api/job/' + id); show(j);
+      if (j.status === 'running' || j.status === 'queued') {
+        const el = $('#tt'); if (el && j.status === 'running') el.textContent = ((Date.now() - t0) / 1000).toFixed(0) + 's';
+      } else { clearInterval(poll); poll = null; if (j.status === 'done') setHead(j); history(); }
+    } catch (e) { }
+  };
+  step(); poll = setInterval(step, 500);
+}
+
+async function submit(reuse) {
+  const text = $('#text').value.trim();
+  if (!reuse && !text) { $('#text').focus(); return; }
+  const scene = reuse ? cur.scene : $('#scene').value;
+  const base = (!reuse && $('#onTop').checked && head && head.scene === scene) ? head.id : null;
+  const body = { text: reuse ? cur.text : text, scene, seed: reuse ? (cur.seed || 0) + 1 : 0, reuse: reuse ? cur.id : null, base, planner };
+  $('#go').disabled = true; $('#go').textContent = '生成中…';
+  try { const { id } = await api('/api/edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); watch(id); }
+  catch (e) { $('#err').hidden = false; $('#err').textContent = '提交失败：' + e.message; $('#go').disabled = false; $('#go').textContent = '生成'; }
+}
+
+async function history() {
+  try {
+    const rows = await api('/api/jobs');
+    $('#strip').innerHTML = rows.filter(r => r.after).map(r => {
+      const t = (r.chain || [r.text]).join(' → ');
+      return `<div class="th" data-id="${r.id}" title="${esc(t)}"><img src="${r.after}" loading="lazy"><div>${esc(t)}</div></div>`;
+    }).join('');
+    document.querySelectorAll('.th').forEach(t => t.onclick = async () => {
+      clearInterval(poll); const j = await api('/api/job/' + t.dataset.id); show(j); setHead(j);
+      if ($('#scene').value !== j.scene) $('#scene').value = j.scene;
+    });
+    if (cur) document.querySelectorAll('.th').forEach(t => t.classList.toggle('cur', t.dataset.id === cur.id));
+  } catch (e) { }
+}
+
+function applyAmt() {
+  const v = +$('#amt').value; $('#amtv').textContent = v + '%';
+  $('#aft').style.opacity = v / 100;      // colours are linear in the splat colour, so this IS the 3D blend
+}
+
+// compare drag
+(() => {
+  const vw = $('#viewer'); let drag = false;
+  const set = e => { const r = vw.getBoundingClientRect(); const x = Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1); vw.style.setProperty('--pos', (x * 100) + '%'); };
+  vw.addEventListener('pointerdown', e => { drag = true; vw.setPointerCapture(e.pointerId); set(e); });
+  vw.addEventListener('pointermove', e => { if (drag) set(e); });
+  vw.addEventListener('pointerup', () => drag = false);
+})();
+
+const segs = (sel, fn) => document.querySelectorAll(sel + ' button').forEach(b => b.onclick = () => {
+  document.querySelectorAll(sel + ' button').forEach(x => x.classList.toggle('on', x === b)); fn(b);
+});
+segs('#walkSeg', b => walkSide = b.dataset.w);
+segs('#cmpSeg', b => { cmp = b.dataset.c; if (cur) setCompare(cur); });
+segs('#sideSeg', b => { sideMode = b.dataset.s; if (cur) setSide(cur); });
+segs('#plSeg', b => planner = b.dataset.p);
+$('#go').onclick = () => submit();
+$('#again').onclick = () => submit(true);
+$('#reset').onclick = () => setHead(null);
+$('#scene').onchange = () => { if (head && head.scene !== $('#scene').value) setHead(null); };
+$('#amt').oninput = applyAmt;
+$('#text').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
+chips(); status(); setInterval(status, 3000); history(); setHead(null);
+const qJob = new URLSearchParams(location.search).get('job');
+if (qJob) {
+  api('/api/job/' + encodeURIComponent(qJob)).then(j => {
+    show(j); setHead(j);
+    if ($('#scene').value !== j.scene) $('#scene').value = j.scene;
+  }).catch(() => { });
+} else {
+  api('/api/status').then(s => {
+    if (s.running && s.running.length) watch(s.running[0]);
+  }).catch(() => { });
+}
+</script>
+</body>
+</html>

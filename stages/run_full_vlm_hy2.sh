@@ -24,6 +24,9 @@ SKIP_PREFLIGHT=0
 VLLM_START_TIMEOUT="${HY2_VLLM_START_TIMEOUT:-900}"
 STAGE05_NPROC=""
 STAGE06_NPROC=""
+TRAJECTORY_SELECTOR=""
+TRAJECTORY_EMOTION=""
+TRAJECTORY_ALLOWLIST=""
 
 usage() {
   cat <<'EOF'
@@ -45,6 +48,9 @@ Options:
   --keep-vllm
   --skip-preflight
   --vllm-start-timeout SECONDS
+  --trajectory-selector PYTHON_FILE
+  --trajectory-emotion amusement|contentment
+  --trajectory-allowlist JSON_FILE
 EOF
 }
 
@@ -67,6 +73,9 @@ while [[ $# -gt 0 ]]; do
     --keep-vllm) KEEP_VLLM=1; shift ;;
     --skip-preflight) SKIP_PREFLIGHT=1; shift ;;
     --vllm-start-timeout) VLLM_START_TIMEOUT="$2"; shift 2 ;;
+    --trajectory-selector) TRAJECTORY_SELECTOR="$2"; shift 2 ;;
+    --trajectory-emotion) TRAJECTORY_EMOTION="$2"; shift 2 ;;
+    --trajectory-allowlist) TRAJECTORY_ALLOWLIST="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -79,6 +88,15 @@ if [[ -n "$IMAGE" && -n "$PANO" ]]; then
   exit 2
 fi
 [[ -n "$IMAGE" || -n "$PANO" ]] || { echo "Provide --image or --panorama" >&2; usage >&2; exit 2; }
+if [[ -n "$TRAJECTORY_SELECTOR" || -n "$TRAJECTORY_EMOTION" || -n "$TRAJECTORY_ALLOWLIST" ]]; then
+  [[ -f "$TRAJECTORY_SELECTOR" ]] || { echo "--trajectory-selector must be an existing Python file" >&2; exit 2; }
+  [[ "$TRAJECTORY_EMOTION" == "amusement" || "$TRAJECTORY_EMOTION" == "contentment" ]] || {
+    echo "--trajectory-emotion must be amusement or contentment" >&2
+    exit 2
+  }
+  [[ -n "$TRAJECTORY_ALLOWLIST" ]] || { echo "--trajectory-allowlist required with selector" >&2; exit 2; }
+  [[ "$KEEP_VLLM" != 1 ]] || { echo "trajectory selector requires vLLM cleanup before DINO scoring" >&2; exit 2; }
+fi
 
 export HY2_VLLM_SESSION="$VLLM_SESSION"
 source "$HY2_SCRIPT_ROOT/configure_gpu_topology.sh"
@@ -211,6 +229,18 @@ cleanup_vllm
 trap - EXIT
 
 ws_args=(--name "$NAME" --nproc "$NPROC" --align-nframe "$ALIGN_NFRAME" --max-reference "$MAX_REFERENCE")
+if [[ -n "$TRAJECTORY_SELECTOR" ]]; then
+  mkdir -p "$(dirname "$TRAJECTORY_ALLOWLIST")"
+  echo "[run_full_vlm_hy2] scoring trajectory affect before WorldStereo"
+  OMP_NUM_THREADS=1 "$HY2_VENV/bin/python" "$TRAJECTORY_SELECTOR" \
+    --scene-dir "$HY2_RUN_ROOT/$NAME/scene" \
+    --emotion "$TRAJECTORY_EMOTION" \
+    --output "$TRAJECTORY_ALLOWLIST" \
+    2>&1 | tee "$HY2_RUN_ROOT/$NAME/logs/03b_trajectory_affect.log"
+  [[ -s "$TRAJECTORY_ALLOWLIST" ]] || { echo "trajectory selector did not create allowlist" >&2; exit 1; }
+  ws_args+=(--trajectory-allowlist "$TRAJECTORY_ALLOWLIST")
+  ws_args+=(--trajectory-emotion "$TRAJECTORY_EMOTION")
+fi
 [[ "$FSDP" == 1 ]] && ws_args+=(--fsdp)
 bash "$HY2_STAGE_ROOT/run_04_worldstereo.sh" "${ws_args[@]}"
 CUDA_VISIBLE_DEVICES="$HY2_STAGE05_CUDA_VISIBLE_DEVICES" bash "$HY2_STAGE_ROOT/run_05_gs_data.sh" --name "$NAME" --nproc "$STAGE05_NPROC"
